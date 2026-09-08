@@ -12,12 +12,26 @@ module Skiplock
       configure
       Worker.cleanup(@hostname)
       @worker = Worker.generate(capacity: @config[:max_threads], hostname: @hostname)
+      @worker_pid = Process.pid
       Cron.setup if @worker.master
       @worker.start(**@config)
-      at_exit { @worker.shutdown }
+      at_exit { shutdown }
     rescue Exception => ex
       @logger.error(ex.to_s)
       @logger.error(ex.backtrace.join("\n"))
+    end
+
+    # Puma owns process signals in async mode. Its worker exit invokes this through
+    # at_exit, so shutdown must be safe when callbacks run more than once and when
+    # an application was preloaded before Puma forked its workers.
+    def shutdown
+      return unless @worker && @worker_pid == Process.pid
+      @shutdown_mutex ||= Mutex.new
+      @shutdown_mutex.synchronize do
+        return if @shutdown_complete
+        @worker.shutdown
+        @shutdown_complete = true
+      end
     end
 
     def standalone(**options)
@@ -34,9 +48,12 @@ module Skiplock
       Signal.trap('HUP') { setup_logger }
       Worker.cleanup(@hostname)
       @worker = Worker.generate(capacity: @config[:max_threads], hostname: @hostname)
+      @worker_pid = Process.pid
+      Cron.setup if @worker.master
       ActiveRecord::Base.connection.disconnect! if @config[:workers] > 1
+      @child_pids = []
       (@config[:workers] - 1).times do |n|
-        fork do
+        @child_pids << fork do
           sleep(0.25*n + 1)
           ActiveRecord::Base.establish_connection
           worker = Worker.generate(capacity: @config[:max_threads], hostname: @hostname, master: false)
@@ -55,14 +72,45 @@ module Skiplock
         break if @shutdown
       end
       @logger.info "[Skiplock] Terminating signal... Waiting for jobs to finish (up to #{@config[:graceful_shutdown]} seconds)..." if @config[:graceful_shutdown]
-      Process.waitall
-      @worker.shutdown
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + @config[:graceful_shutdown] if @config[:graceful_shutdown]
+      signal_children(@child_pids, 'TERM')
+      begin
+        shutdown
+      ensure
+        reap_children(@child_pids, deadline)
+      end
     rescue Exception => ex
       @logger.error(ex.to_s)
       @logger.error(ex.backtrace.join("\n"))
     end
 
     private
+
+    def signal_children(child_pids, signal)
+      child_pids.each do |pid|
+        Process.kill(signal, pid)
+      rescue Errno::ESRCH
+      end
+    end
+
+    def reap_children(child_pids, deadline)
+      remaining = child_pids.dup
+      while remaining.any?
+        remaining.delete_if do |pid|
+          Process.waitpid(pid, Process::WNOHANG)
+        rescue Errno::ECHILD
+          true
+        end
+        break if remaining.empty?
+        break if deadline && Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
+        sleep 0.05
+      end
+      signal_children(remaining, 'KILL')
+      remaining.each do |pid|
+        Process.waitpid(pid)
+      rescue Errno::ECHILD
+      end
+    end
 
     def banner
       title = "Skiplock #{Skiplock::VERSION} (Rails #{Rails::VERSION::STRING} | Ruby #{RUBY_VERSION}-p#{RUBY_PATCHLEVEL})"

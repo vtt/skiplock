@@ -19,10 +19,25 @@ module Skiplock
     end
 
     def shutdown
-      @running = false
-      @executor.shutdown
-      @executor.kill unless @executor.wait_for_termination(@config[:graceful_shutdown])
-      Skiplock.logger.info "[Skiplock] Shutdown of #{self.master ? 'master' : 'cluster'} worker#{(' ' + @num.to_s) if @num > 0 && @config[:workers] > 2} (PID: #{self.pid}) was completed."
+      @shutdown_mutex ||= Mutex.new
+      @shutdown_mutex.synchronize do
+        return if @shutdown_complete
+        @running = false
+        @dispatch_mutex ||= Mutex.new
+        if @executor
+          @dispatch_mutex.synchronize { @executor.shutdown }
+          @executor.kill unless @executor.wait_for_termination((@config || {})[:graceful_shutdown])
+        end
+        @shutdown_complete = true
+        begin
+          self.delete
+        rescue StandardError => ex
+          Skiplock.logger.error("[Skiplock] Unable to delete worker #{self.id} during shutdown: #{ex}") if Skiplock.logger
+        end
+        worker_num = @num.to_i
+        worker_count = (@config || {})[:workers].to_i
+        Skiplock.logger.info "[Skiplock] Shutdown of #{self.master ? 'master' : 'cluster'} worker#{(' ' + worker_num.to_s) if worker_num > 0 && worker_count > 2} (PID: #{self.pid}) was completed." if Skiplock.logger
+      end
     end
 
     def start(worker_num: 0, **config)
@@ -32,6 +47,7 @@ module Skiplock
       @namespace_query = Skiplock.namespace.nil? ? "namespace IS NULL" : "namespace = '#{Skiplock.namespace}'"
       @queues_order_query = @config[:queues].map { |q,v| "WHEN queue_name = '#{q}' THEN #{v}" }.join(' ') if @config[:queues].is_a?(Hash) && @config[:queues].count > 0
       @running = true
+      @dispatch_mutex = Mutex.new
       @map = ::PG::TypeMapByOid.new
       @map.add_coder(::PG::TextDecoder::Boolean.new(oid: 16, name: 'bool'))
       @map.add_coder(::PG::TextDecoder::Integer.new(oid: 20, name: 'int8'))
@@ -73,17 +89,21 @@ module Skiplock
               next_schedule_at = Time.now.to_f
             end
             if Time.now.to_f >= next_schedule_at && @executor.remaining_capacity > 1  # reserves 1 slot in queue for Job.flush in case of pg_connection error
-              result = nil
-              @connection.transaction do |conn|
-                conn.exec("SELECT id, running, scheduled_at FROM skiplock.jobs WHERE running = FALSE AND expired_at IS NULL AND finished_at IS NULL AND #{@namespace_query} ORDER BY scheduled_at ASC NULLS FIRST,#{@queues_order_query ? ' CASE ' + @queues_order_query + ' ELSE NULL END ASC NULLS LAST,' : ''} priority ASC NULLS LAST, created_at ASC FOR UPDATE SKIP LOCKED LIMIT 1") do |r|
-                  result = r.first
-                  conn.exec("UPDATE skiplock.jobs SET running = TRUE, worker_id = '#{self.id}', updated_at = NOW() WHERE id = '#{result['id']}' RETURNING *") { |r| result = r.first } if result && result['scheduled_at'].to_f <= Time.now.to_f
+              @dispatch_mutex.synchronize do
+                if @running
+                  result = nil
+                  @connection.transaction do |conn|
+                    conn.exec("SELECT id, running, scheduled_at FROM skiplock.jobs WHERE running = FALSE AND expired_at IS NULL AND finished_at IS NULL AND #{@namespace_query} ORDER BY scheduled_at ASC NULLS FIRST,#{@queues_order_query ? ' CASE ' + @queues_order_query + ' ELSE NULL END ASC NULLS LAST,' : ''} priority ASC NULLS LAST, created_at ASC FOR UPDATE SKIP LOCKED LIMIT 1") do |r|
+                      result = r.first
+                      conn.exec("UPDATE skiplock.jobs SET running = TRUE, worker_id = '#{self.id}', updated_at = NOW() WHERE id = '#{result['id']}' RETURNING *") { |r| result = r.first } if result && result['scheduled_at'].to_f <= Time.now.to_f
+                    end
+                  end
+                  if result && result['running']
+                    @executor.post { Rails.application.executor.wrap { Job.instantiate(result).execute(purge_completion: @config[:purge_completion], max_retries: @config[:max_retries]) } }
+                  else
+                    next_schedule_at = (result ? result['scheduled_at'].to_f : Float::INFINITY)
+                  end
                 end
-              end
-              if result && result['running']
-                @executor.post { Rails.application.executor.wrap { Job.instantiate(result).execute(purge_completion: @config[:purge_completion], max_retries: @config[:max_retries]) } }
-              else
-                next_schedule_at = (result ? result['scheduled_at'].to_f : Float::INFINITY)
               end
             end
             notifications = { 'skiplock::jobs' => [], 'skiplock::workers' => [] }

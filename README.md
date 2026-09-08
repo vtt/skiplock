@@ -76,7 +76,7 @@ The library is quite small compared to other PostgreSQL job queues (eg. *delay_j
     - **log_level** (*string*): sets logging level (`debug, info, warn, error, fatal, unknown`)
     - **log_count** (*integer*): number of log files to keep (ie: log rotation)
     - **log_size** (*integer*): maximum size per log file (in bytes)
-    - **namespace** (*string*): sets namespace for jobs (workers will only process jobs of specified namespace)
+    - **namespace** (*string*): routes a category of jobs to workers configured with the same namespace; an empty value selects the default, unnamespaced category. Cron jobs always use the default category.
     - **notification** (*string*): sets the library to be used for notifying errors and exceptions (`auto, airbrake, bugsnag, exception_notification, custom`); using `auto` will detect library if available.  See `Notification system` for more details
     - **extensions** (*multi*): enable or disable the class method extension.  See `ClassMethod extension` for more details
     - **purge_completion** (*boolean*): when set to **true** will delete jobs after they were completed successfully; if set to **false** then the completed jobs should be purged periodically to maximize performance (eg. clean up old jobs after 3 months); queued jobs can manually override using `purge` option
@@ -86,8 +86,12 @@ The library is quite small compared to other PostgreSQL job queues (eg. *delay_j
     #### **Async mode**
     When **workers** is set to **0** then the jobs will be performed in the web server process using separate threads.  If using multi-worker cluster mode web server like Puma, then all the Puma workers will also be able to perform `Skiplock` jobs.
 
+    In async mode the application server owns process signals. Skiplock does not install `INT` or `TERM` handlers; it shuts down its thread pool from a process-local, idempotent exit callback. This allows Puma workers to finish jobs for up to `graceful_shutdown` seconds without Skiplock interfering with Puma's signal handling. Puma's own worker shutdown timeout must allow at least the same amount of time. Async workers must be initialized after Puma forks; if `preload_app!` is enabled, use a Puma worker-boot hook or run Skiplock in standalone mode because worker threads are not inherited across a fork.
+
     #### **Standalone mode**
     `Skiplock` standalone mode can be launched by using the `skiplock` executable; command line options can be provided to override the `Skiplock` configuration file.  
+
+    In standalone multi-process mode the Skiplock parent owns its child processes. On `INT` or `TERM`, it forwards `TERM` to every child, shuts down all worker thread pools against one shared `graceful_shutdown` deadline, and terminates any child that remains after the deadline.
     ```
     $ bundle exec skiplock -h
     Usage: skiplock [options]
@@ -140,6 +144,8 @@ Outside the Rails application:
 
 ## Cron system
 `Skiplock` provides the capability to setup cron jobs for running tasks periodically.  It fully supports the cron syntax to specify the frequency of the jobs.  To setup a cron job, simply assign a valid cron schedule to the constant `CRON` for the Job Class.
+
+Cron schedules are global and are intentionally stored in the default, empty Skiplock namespace. Ruby module namespaces remain part of the complete job class name, so `Reports::CleanupJob` and `Mail::CleanupJob` are distinct schedules. At least one unnamespaced worker must be running to execute cron jobs; workers configured with a nonempty Skiplock namespace do not process them. Both async and standalone master workers reconcile cron definitions at startup.
 - setup `MyJob` to run as cron job every hour at 30 minutes past
 
     ```ruby
@@ -176,7 +182,7 @@ Outside the Rails application:
     ```
 If the retry attempt limit configured in ActiveJob has been reached, then the control will be passed back to `Skiplock` to be marked as an expired job.
 
-If the `retry_on` block is not defined, then the built-in retry system of `Skiplock` will kick in automatically.  The retrying schedule is using an exponential formula (5 + 2**attempt).  The `Skiplock` configuration `max_retries` determines the the limit of attempts before the failing job is marked as expired.  The maximum retry limit can be set as high as 20; this allows up to 12 days of retrying before the job is marked as expired.
+If the `retry_on` block is not defined, then the built-in retry system of `Skiplock` will kick in automatically. The delay before each retry uses the exponential formula `5 + 2**attempt` seconds. The first retry is delayed 7 seconds; at the maximum supported retry count of 20, the final individual delay is approximately 12.1 days. The cumulative delay across all 20 retries is approximately 24.3 days. The `Skiplock` configuration `max_retries` determines the limit of attempts before the failing job is marked as expired.
 
 ## Notification system
 `Skiplock` can use existing exception notification library to notify errors and exceptions.  It supports `airbrake`, `bugsnag`, and `exception_notification`.  Custom notification can also be called whenever an exception occurs; it can be configured in an initializer like below:
@@ -213,11 +219,15 @@ To enable extension for specific classes and modules only then set the configura
   ```
 
 ## Fault tolerant
-`Skiplock` ensures that jobs will be executed sucessfully only once even if database connection is lost during or after the job was dispatched.  Successful jobs are marked as completed or removed (with `purge_completion` global configuration or `purge` job option); failed or interrupted jobs are marked for retry.
+`Skiplock` ensures that jobs will be executed successfully only once even if database connection is lost during or after the job was dispatched.  Successful jobs are marked as completed or removed (with `purge_completion` global configuration or `purge` job option); failed or interrupted jobs are marked for retry.
+
+"Successfully only once" means that a job record can be recorded as successfully completed only once. Failed or interrupted attempts may execute again and do not count as a successful completion. Jobs that produce external, non-transactional side effects such as SMTP delivery or HTTP requests should therefore be idempotent, because a process can be interrupted after the external system accepts an operation but before Skiplock records the successful completion.
 
 However, when the database connection is dropped for any reasons and the commit is lost, `Skiplock` will then save the commit data to local disk (as `tmp/skiplock/<job_id>`) and synchronize with the database when the connection resumes.
 
 This also protects long running in-progress jobs that are terminated abruptly during a graceful shutdown with timeout; these will be queued for retry.
+
+Worker ownership is host-affine by design. If a job is assigned to a worker on a particular host and that host becomes unavailable, another host does not take ownership of it. The job waits until the original host returns, removes its obsolete worker records, and releases the job for retry. Hosts running Skiplock should therefore be supervised and stale worker heartbeats should be monitored.
 
 ## Scalability
 `Skiplock` can scale both vertically and horizontally.  To scale vertically, simply increase the number of `Skiplock` workers per host.  To scale horizontally, simply deploy `Skiplock` to multiple hosts sharing the same PostgreSQL database.

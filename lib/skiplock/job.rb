@@ -69,7 +69,7 @@ module Skiplock
         if (self.executions.to_i >= self.max_retries + 1) || self.exception_executions.key?('activejob_error') || self.exception.is_a?(Skiplock::Extension::ProxyError)
           self.expired_at = Time.now
         else
-          self.scheduled_at = Time.now + (5 * 2**self.executions.to_i)
+          self.scheduled_at = Time.now + (5 + 2**self.executions.to_i)
         end
       elsif self.finished_at
         if self.cron
