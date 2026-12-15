@@ -20,7 +20,7 @@ class JobTest < SkiplockTest
       job.max_retries = 20
       now = Time.utc(2026, 1, 1)
 
-      Time.stub(:now, now) { job.dispose }
+      Skiplock::Job.stub(:db_now, now) { job.dispose } # (the database's clock: the dispatcher compares with it)
 
       assert_in_delta now.to_f + expected_delay,
                       job.reload.scheduled_at.to_f,

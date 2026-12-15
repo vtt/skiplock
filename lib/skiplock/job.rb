@@ -1,5 +1,5 @@
 module Skiplock
-  class Job < ActiveRecord::Base
+  class Job < Record
     self.implicit_order_column = 'updated_at'
     attribute :activejob_error
     attribute :exception
@@ -33,14 +33,46 @@ module Skiplock
         Thread.current[:skiplock_job].scheduled_at = timestamp
         Thread.current[:skiplock_job]
       else
-        serialize = activejob.serialize
-        self.create!(serialize.slice(*self.column_names).merge('id' => serialize['job_id'], 'data' => { 'arguments' => serialize['arguments'], 'options' => options }, 'namespace' => Skiplock.namespace, 'scheduled_at' => timestamp))
+        self.create!(self.row_of(activejob, timestamp))
       end
+    end
+
+    # perform_all_later: one INSERT for all of them (no model callbacks; the
+    # row triggers still fire, so workers are woken and counters kept); each
+    # job marked enqueued, as Active Job expects; the count returned
+    def self.enqueue_all(activejobs)
+      return 0 if activejobs.empty?
+      now = Time.now
+      rows = activejobs.map do |activejob|
+        at = activejob.scheduled_at
+        self.row_of(activejob, at && Time.at(at.to_f)).merge('created_at' => now, 'updated_at' => now)
+      end
+      columns = rows.flat_map(&:keys).uniq
+      if self.respond_to?(:insert_all)
+        self.insert_all(rows.map { |row| columns.to_h { |c| [ c, row[c] ] } })
+      else
+        rows.each { |row| self.create!(row) } # (Rails before 6: one by one)
+      end
+      activejobs.each { |activejob| activejob.successfully_enqueued = true if activejob.respond_to?(:successfully_enqueued=) }
+      activejobs.size
+    end
+
+    def self.row_of(activejob, timestamp)
+      options = activejob.instance_variable_get('@skiplock_options') || {}
+      serialize = activejob.serialize
+      serialize.slice(*self.column_names).merge('id' => serialize['job_id'], 'data' => { 'arguments' => serialize['arguments'], 'options' => options }, 'namespace' => Skiplock.namespace, 'scheduled_at' => timestamp)
+    end
+
+    # the database's time (UTC), for times the dispatcher compares with its
+    # own clock: a retry's (never the app server's, which may differ when
+    # the database runs on another server)
+    def self.db_now
+      self.connection.select_value("SELECT now() AT TIME ZONE 'UTC'").then { |t| t.is_a?(String) ? Time.parse("#{t} UTC") : t }
     end
 
     # resynchronize jobs that could not commit to database and reset any abandoned jobs for retry
     def self.flush
-      Dir.mkdir('tmp/skiplock') unless Dir.exist?('tmp/skiplock')
+      FileUtils.mkdir_p('tmp/skiplock')
       Dir.glob('tmp/skiplock/*').each do |f|
         disposed = true
         if self.exists?(id: File.basename(f), running: true)
@@ -69,7 +101,7 @@ module Skiplock
         if (self.executions.to_i >= self.max_retries + 1) || self.exception_executions.key?('activejob_error') || self.exception.is_a?(Skiplock::Extension::ProxyError)
           self.expired_at = Time.now
         else
-          self.scheduled_at = Time.now + (5 + 2**self.executions.to_i)
+          self.scheduled_at = self.class.db_now + (5 + 2**self.executions.to_i)
         end
       elsif self.finished_at
         if self.cron

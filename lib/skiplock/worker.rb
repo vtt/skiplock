@@ -1,13 +1,27 @@
 module Skiplock
-  class Worker < ActiveRecord::Base
+  class Worker < Record
     self.implicit_order_column = 'updated_at'
     has_many :jobs, inverse_of: :worker
 
-    def self.cleanup(hostname = nil)
-      delete_ids = []
-      self.where(namespace: Skiplock.namespace, hostname: hostname || Socket.gethostname).each do |worker|
+    # Workers that are gone, their running jobs back in the queue at the
+    # next Job.flush. This host's: a process no longer running, or no
+    # heartbeat (every minute) for 10 minutes. Other hosts' only with
+    # `stale` (config stale_worker, seconds): no heartbeat for that long (the
+    # process gone, the host down or cut off that long, or rows copied with
+    # the database from another server). Without it ownership stays
+    # host-affine: a host's jobs wait for that host (see Fault tolerant in
+    # the README). (A host cut off longer than `stale` that comes back: its
+    # jobs may have run again elsewhere; its workers register again.)
+    OWN_HOST_STALE = 600
+
+    def self.cleanup(hostname = nil, stale: nil)
+      scope = self.where(namespace: Skiplock.namespace)
+      older = ->(seconds) { scope.where("updated_at < (NOW() AT TIME ZONE 'UTC') - make_interval(secs => ?)", seconds.to_f) }
+      own = scope.where(hostname: hostname || Socket.gethostname)
+      delete_ids = (stale ? older.(stale) : older.(OWN_HOST_STALE).merge(own)).pluck(:id)
+      own.where.not(id: delete_ids).each do |worker|
         sid = Process.getsid(worker.pid) rescue nil
-        delete_ids << worker.id if worker.sid != sid || worker.updated_at < 10.minutes.ago
+        delete_ids << worker.id if worker.sid != sid
       end
       self.where(id: delete_ids).delete_all if delete_ids.count > 0
     end
@@ -43,7 +57,7 @@ module Skiplock
     def start(worker_num: 0, **config)
       @num = worker_num
       @config = config
-      @pg_config = ActiveRecord::Base.connection.raw_connection.conninfo_hash.compact
+      @pg_config = Record.connection.raw_connection.conninfo_hash.compact
       @namespace_query = Skiplock.namespace.nil? ? "namespace IS NULL" : "namespace = '#{Skiplock.namespace}'"
       @queues_order_query = @config[:queues].map { |q,v| "WHEN queue_name = '#{q}' THEN #{v}" }.join(' ') if @config[:queues].is_a?(Hash) && @config[:queues].count > 0
       @running = true
@@ -60,7 +74,7 @@ module Skiplock
       @executor.post { run }
       if @config[:standalone]
         Process.setproctitle("skiplock: #{self.master ? 'master' : 'cluster'} worker#{(' ' + @num.to_s) if @num > 0 && @config[:workers] > 2} [#{Rails.application.class.name.deconstantize.downcase}:#{Rails.env}]")
-        ActiveRecord::Base.connection.throw_away!
+        Record.connection.throw_away!
       end
     end
 
@@ -69,6 +83,8 @@ module Skiplock
     def establish_connection
       @connection = ::PG.connect(@pg_config)
       @connection.type_map_for_results = @map
+      @connection.exec("SET TIME ZONE 'UTC'").clear # (as Rails' own sessions: the times it writes are UTC like theirs)
+      @db_offset = @connection.exec('SELECT EXTRACT(EPOCH FROM NOW())::float8 AS now').first['now'].to_f - Time.now.to_f
       @connection.exec('LISTEN "skiplock::jobs"').clear
       @connection.exec('LISTEN "skiplock::workers"').clear
     end
@@ -93,15 +109,18 @@ module Skiplock
                 if @running
                   result = nil
                   @connection.transaction do |conn|
-                    conn.exec("SELECT id, running, scheduled_at FROM skiplock.jobs WHERE running = FALSE AND expired_at IS NULL AND finished_at IS NULL AND #{@namespace_query} ORDER BY scheduled_at ASC NULLS FIRST,#{@queues_order_query ? ' CASE ' + @queues_order_query + ' ELSE NULL END ASC NULLS LAST,' : ''} priority ASC NULLS LAST, created_at ASC FOR UPDATE SKIP LOCKED LIMIT 1") do |r|
+                    # due by the database's clock (not this server's: the database may run on another);
+                    # its clock's offset from this one kept, to wait for a job scheduled later
+                    conn.exec("SELECT id, running, scheduled_at, (scheduled_at IS NULL OR scheduled_at <= (NOW() AT TIME ZONE 'UTC')) AS due, EXTRACT(EPOCH FROM NOW())::float8 AS db_now FROM skiplock.jobs WHERE running = FALSE AND expired_at IS NULL AND finished_at IS NULL AND #{@namespace_query} ORDER BY scheduled_at ASC NULLS FIRST,#{@queues_order_query ? ' CASE ' + @queues_order_query + ' ELSE NULL END ASC NULLS LAST,' : ''} priority ASC NULLS LAST, created_at ASC FOR UPDATE SKIP LOCKED LIMIT 1") do |r|
                       result = r.first
-                      conn.exec("UPDATE skiplock.jobs SET running = TRUE, worker_id = '#{self.id}', updated_at = NOW() WHERE id = '#{result['id']}' RETURNING *") { |r| result = r.first } if result && result['scheduled_at'].to_f <= Time.now.to_f
+                      @db_offset = result['db_now'].to_f - Time.now.to_f if result
+                      conn.exec("UPDATE skiplock.jobs SET running = TRUE, worker_id = '#{self.id}', updated_at = (NOW() AT TIME ZONE 'UTC') WHERE id = '#{result['id']}' RETURNING *") { |r| result = r.first } if result && result['due']
                     end
                   end
                   if result && result['running']
                     @executor.post { Rails.application.executor.wrap { Job.instantiate(result).execute(purge_completion: @config[:purge_completion], max_retries: @config[:max_retries]) } }
                   else
-                    next_schedule_at = (result ? result['scheduled_at'].to_f : Float::INFINITY)
+                    next_schedule_at = (result ? local_time(result['scheduled_at'].to_f) : Float::INFINITY)
                   end
                 end
               end
@@ -117,11 +136,12 @@ module Skiplock
               notifications['skiplock::jobs'].each do |n|
                 op, id, worker_id, namespace, job_class, queue_name, running, expired_at, finished_at, scheduled_at = n.split(',')
                 next if op == 'DELETE' || running == 'true' || namespace != Skiplock.namespace || expired_at.to_f > 0 || finished_at.to_f > 0
-                next_schedule_at = scheduled_at.to_f if scheduled_at.to_f < next_schedule_at
+                next_schedule_at = local_time(scheduled_at.to_f) if local_time(scheduled_at.to_f) < next_schedule_at
               end
             end
             if Process.clock_gettime(Process::CLOCK_MONOTONIC) - timestamp > 60
-              @connection.exec("UPDATE skiplock.workers SET updated_at = NOW() WHERE id = '#{self.id}'").clear
+              heartbeat
+              @executor.post { Rails.application.executor.wrap { Worker.cleanup(self.hostname, stale: @config[:stale_worker]); Job.flush } } if self.master
               timestamp = Process.clock_gettime(Process::CLOCK_MONOTONIC)
             end
           rescue Exception => ex
@@ -143,6 +163,28 @@ module Skiplock
       end
     ensure
       @connection.close if @connection && !@connection.finished?
+    end
+
+    # this worker alive (updated_at); its row gone (removed as stale by
+    # another host while this one was cut off, or the queue reset): made
+    # again, the same id (a master again only if no other master took the
+    # place meanwhile)
+    def heartbeat
+      return if @connection.exec("UPDATE skiplock.workers SET updated_at = (NOW() AT TIME ZONE 'UTC') WHERE id = '#{self.id}'").cmd_tuples > 0
+      columns = 'id, pid, sid, capacity, hostname, namespace, master'
+      values = [ self.id, self.pid, self.sid, self.capacity, self.hostname, self.namespace.to_s ]
+      placeholders = '$1, $2, $3, $4, $5, $6'
+      registered = self.master && @connection.exec_params("INSERT INTO skiplock.workers (#{columns}) VALUES (#{placeholders}, TRUE) ON CONFLICT DO NOTHING", values).cmd_tuples > 0
+      unless registered
+        @connection.exec_params("INSERT INTO skiplock.workers (#{columns}) VALUES (#{placeholders}, FALSE) ON CONFLICT (id) DO NOTHING", values).clear
+        self.master = false
+      end
+      Skiplock.logger.warn "[Skiplock] Worker #{self.id} (PID: #{self.pid}) was not registered (removed as stale, or the queue reset): registered again#{' as master' if registered}" if Skiplock.logger
+    end
+
+    # a time on the database's clock, on this server's (see run)
+    def local_time(db_time)
+      db_time - (@db_offset || 0)
     end
 
     def wait(timeout = 1)

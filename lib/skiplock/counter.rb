@@ -1,5 +1,5 @@
 module Skiplock
-  class Counter < ActiveRecord::Base
+  class Counter < Record
     self.implicit_order_column = 'day'
   end
 end

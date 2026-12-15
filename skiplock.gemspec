@@ -23,7 +23,7 @@ Gem::Specification.new do |spec|
   spec.add_dependency "concurrent-ruby", ">= 1.0.2"
   spec.add_dependency "parse-cron", "~> 0.1"
 
-  spec.add_development_dependency "minitest", ">= 5.0"
+  spec.add_development_dependency "minitest", ">= 5.0", "< 6" # (6 moved minitest/mock and stubs into a gem of its own)
   spec.add_development_dependency "pg", ">= 1.0"
   spec.add_development_dependency "rake", ">= 12.0"
 end

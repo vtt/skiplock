@@ -66,6 +66,8 @@ The library is quite small compared to other PostgreSQL job queues (eg. *delay_j
       default: 200
       mailers: 999
     workers: 0
+    stale_worker:
+    enqueue_after_commit: false
     ```
     Available configuration options are:
     - **graceful_shutdown** (*integer*): sets the number of seconds to wait for jobs to finish before being killed during shutdown
@@ -82,6 +84,8 @@ The library is quite small compared to other PostgreSQL job queues (eg. *delay_j
     - **purge_completion** (*boolean*): when set to **true** will delete jobs after they were completed successfully; if set to **false** then the completed jobs should be purged periodically to maximize performance (eg. clean up old jobs after 3 months); queued jobs can manually override using `purge` option
     - **queues** (*hash*): defines the set of queues with priorities; lower priority takes precedence
     - **workers** (*integer*) sets the maximum number of processes when running in standalone mode using the `skiplock` executable; setting this to **0** will enable **async mode**
+    - **stale_worker** (*integer*): seconds without a heartbeat (every minute; at least 120) after which a worker on **any** host is considered gone and its running jobs are retried elsewhere; unset (the default) keeps ownership host-affine (see `Fault tolerant`)
+    - **enqueue_after_commit** (*boolean*): on Rails 7.2, whether a job enqueued inside a transaction waits for its commit; by default it doesn't (the job row commits or rolls back with the data). Rails 8 decides per job class (`ActiveJob::Base.enqueue_after_transaction_commit`)
 
     #### **Async mode**
     When **workers** is set to **0** then the jobs will be performed in the web server process using separate threads.  If using multi-worker cluster mode web server like Puma, then all the Puma workers will also be able to perform `Skiplock` jobs.
@@ -227,7 +231,24 @@ However, when the database connection is dropped for any reasons and the commit 
 
 This also protects long running in-progress jobs that are terminated abruptly during a graceful shutdown with timeout; these will be queued for retry.
 
-Worker ownership is host-affine by design. If a job is assigned to a worker on a particular host and that host becomes unavailable, another host does not take ownership of it. The job waits until the original host returns, removes its obsolete worker records, and releases the job for retry. Hosts running Skiplock should therefore be supervised and stale worker heartbeats should be monitored.
+Worker ownership is host-affine by design. If a job is assigned to a worker on a particular host and that host becomes unavailable, another host does not take ownership of it. The job waits until the original host returns, removes its obsolete worker records, and releases the job for retry. Hosts running Skiplock should therefore be supervised and stale worker heartbeats should be monitored. With `stale_worker` set, a worker on any host without a heartbeat for that long is removed by the master and its jobs are retried; a job that host was running may then run twice, so its jobs should be idempotent. A worker whose record was removed while it was cut off registers again at its next heartbeat.
+
+Times that decide when a job runs are the database's: a job is due when its `scheduled_at` has passed by the database's clock, and retries are scheduled from it, so a database on another server with a clock that differs doesn't run jobs early or late. The workers' own connections use UTC, as Rails' do.
+
+### Copied databases
+A copy of the database (to make another node of a replicated cluster, or a staging copy) carries the source's queue. To keep the copy from running the source's jobs, empty it before starting `Skiplock` on it:
+```ruby
+Skiplock.reset!                 # the jobs and workers; cron jobs are made again when Skiplock starts
+Skiplock.reset!(counters: true) # the statistics too
+```
+A restore that should carry on with its queue (the same application, after a loss) needs no reset.
+
+### The queue's database
+Skiplock's models (`Skiplock::Job`, `Skiplock::Worker`, `Skiplock::Counter`) inherit from `Skiplock::Record`, which uses `ActiveRecord::Base`'s connection unless configured. An application that routes its models elsewhere can pin the queue explicitly:
+```ruby
+Skiplock::Record.connects_to database: { writing: :queue }
+```
+`ActiveJob.perform_all_later` writes all the jobs in one INSERT.
 
 ## Scalability
 `Skiplock` can scale both vertically and horizontally.  To scale vertically, simply increase the number of `Skiplock` workers per host.  To scale horizontally, simply deploy `Skiplock` to multiple hosts sharing the same PostgreSQL database.

@@ -10,7 +10,7 @@ module Skiplock
     def async
       setup_logger
       configure
-      Worker.cleanup(@hostname)
+      Worker.cleanup(@hostname, stale: @config[:stale_worker])
       @worker = Worker.generate(capacity: @config[:max_threads], hostname: @hostname)
       @worker_pid = Process.pid
       Cron.setup if @worker.master
@@ -46,11 +46,14 @@ module Skiplock
       Signal.trap('INT') { @shutdown = true }
       Signal.trap('TERM') { @shutdown = true }
       Signal.trap('HUP') { setup_logger }
-      Worker.cleanup(@hostname)
+      Worker.cleanup(@hostname, stale: @config[:stale_worker])
       @worker = Worker.generate(capacity: @config[:max_threads], hostname: @hostname)
       @worker_pid = Process.pid
       Cron.setup if @worker.master
-      ActiveRecord::Base.connection.disconnect! if @config[:workers] > 1
+      if @config[:workers] > 1
+        ActiveRecord::Base.connection.disconnect!
+        Record.connection.disconnect! unless Record.connection_pool.equal?(ActiveRecord::Base.connection_pool) # (the queue pinned to a database of its own)
+      end
       @child_pids = []
       (@config[:workers] - 1).times do |n|
         @child_pids << fork do
@@ -132,6 +135,7 @@ module Skiplock
       end
       @logger.info "                Log file: #{@config[:log_file] || '(disabled)'}"
       @logger.info "                 Workers: #{@config[:workers]}"
+      @logger.info "            Stale worker: #{@config[:stale_worker] ? "#{@config[:stale_worker]}s, any host" : '(host-affine)'}"
       @logger.info "                  Queues: #{@config[:queues].map {|k,v| k + '(' + v.to_s + ')'}.join(', ')}" if @config[:queues].is_a?(Hash)
       @logger.info "                     PID: #{Process.pid}"
       @logger.info "-"*(title.length)
@@ -156,6 +160,8 @@ module Skiplock
       @config[:max_threads] = 20 if @config[:max_threads] > 20
       @config[:min_threads] = 0 if @config[:min_threads] < 0
       @config[:workers] = 0 if @config[:workers] < 0
+      @config[:stale_worker] = [ @config[:stale_worker].to_i, 120 ].max if @config[:stale_worker] # (two missed heartbeats at least; unset: host-affine)
+      Skiplock.enqueue_after_commit = @config[:enqueue_after_commit] == true
       @config[:queues].values.each { |v| raise 'Queue value must be an integer' unless v.is_a?(Integer) } if @config[:queues].is_a?(Hash)
       if @config[:notification] == 'auto'
         if defined?(Airbrake)
