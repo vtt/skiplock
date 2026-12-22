@@ -26,9 +26,16 @@ module Skiplock
       self.where(id: delete_ids).delete_all if delete_ids.count > 0
     end
 
+    # The host's master when there's none (it schedules the CRON jobs), else
+    # a worker beside it: the reason said when it isn't the master.
     def self.generate(capacity:, hostname:, master: true)
       worker = self.create!(pid: Process.pid, sid: Process.getsid(), master: master, hostname: hostname, capacity: capacity, namespace: Skiplock.namespace)
-    rescue
+    rescue StandardError => ex
+      if ex.is_a?(ActiveRecord::RecordNotUnique)
+        Skiplock.logger&.info("[Skiplock] Another master worker runs on #{hostname}: this one (PID: #{Process.pid}) isn't the master (it doesn't schedule CRON jobs)")
+      else
+        Skiplock.logger&.error("[Skiplock] Unable to register as the master worker (#{ex.class}: #{ex.message}): registering as a worker")
+      end
       worker = self.create!(pid: Process.pid, sid: Process.getsid(), master: false, hostname: hostname, capacity: capacity, namespace: Skiplock.namespace)
     end
 

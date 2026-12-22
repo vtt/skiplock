@@ -1,3 +1,3 @@
 module Skiplock
-  VERSION = Version = '1.1.9'
+  VERSION = Version = '1.2.0'
 end
