@@ -75,6 +75,70 @@ class ReplicationTest < SkiplockTest
     pg&.close
   end
 
+  # Puma's hot restart execs in the same process: no at_exit, so the master's
+  # row stays, fresh, with this process's pid and sid; the restarted process
+  # is the master again (it used to register as a plain worker, and every
+  # other restart left the host without one: no CRON setup)
+  def test_a_process_restarted_in_place_is_the_master_again_and_sets_up_cron
+    before = worker(hostname: 'this-host', master: true) # (as the process left it before the exec)
+    other = worker(hostname: 'other-node', master: true, pid: Process.pid) # (another host's: the same pid, not this process)
+    manager = Skiplock::Manager.allocate
+    manager.instance_variable_set(:@config, Skiplock::DEFAULT_CONFIG.dup.symbolize_keys)
+    manager.instance_variable_set(:@hostname, 'this-host')
+    manager.instance_variable_set(:@logger, Logger.new(nil))
+    %i[setup_logger configure].each { |method| manager.define_singleton_method(method) {} }
+    cron_setups = 0
+    Skiplock::Worker.alias_method(:original_start, :start)
+    Skiplock::Worker.remove_method(:start)
+    Skiplock::Worker.define_method(:start) { |**| } # (no threads here)
+    Skiplock::Cron.stub(:setup, -> { cron_setups += 1 }) { manager.async }
+    current = manager.instance_variable_get(:@worker)
+    assert current.master, 'the master again'
+    assert_equal 1, cron_setups
+    refute Skiplock::Worker.exists?(before.id), "the row from before the restart: gone"
+    assert Skiplock::Worker.exists?(other.id), "another host's: kept"
+    assert_equal [ current.id ], Skiplock::Worker.where(hostname: 'this-host').pluck(:id)
+  ensure
+    Skiplock::Worker.remove_method(:start)
+    Skiplock::Worker.alias_method(:start, :original_start)
+    Skiplock::Worker.remove_method(:original_start)
+    manager&.instance_variable_set(:@shutdown_complete, true) # (its at_exit: nothing left to do)
+  end
+
+  # A host whose master is gone (nobody cleans up its row: only a master
+  # does): a worker beside it takes over at its heartbeat and sets up the
+  # CRON jobs; a live master stays
+  def test_a_worker_takes_over_a_dead_master_never_a_live_one
+    pg = PG.connect(conn.raw_connection.conninfo_hash.compact)
+    posted = []
+    executor = Object.new
+    executor.define_singleton_method(:post) { |&block| posted << block }
+    live = worker(hostname: 'this-host', master: true, age: 30)
+    w = worker(hostname: 'this-host', pid: Process.pid)
+    w.instance_variable_set(:@connection, pg)
+    w.instance_variable_set(:@executor, executor)
+    w.instance_variable_set(:@namespace_query, "namespace = ''")
+    w.send(:take_over_master)
+    refute w.master
+    assert Skiplock::Worker.find(live.id).master, 'a live master stays'
+    assert_empty posted
+
+    conn.execute("UPDATE skiplock.workers SET updated_at = (NOW() AT TIME ZONE 'UTC') - make_interval(secs => 700) WHERE id = '#{live.id}'") # (no heartbeat for over 10 minutes)
+    w.send(:take_over_master)
+    assert w.master
+    assert Skiplock::Worker.find(w.id).master, 'took over'
+    refute Skiplock::Worker.exists?(live.id), "the dead master's row: gone"
+    assert_equal 1, posted.size, 'the CRON jobs set up (and the queue flushed)'
+
+    gone = worker(hostname: 'this-host', master: false, pid: 2**22 + 9) # (a process no longer running)
+    conn.execute("UPDATE skiplock.workers SET master = FALSE WHERE id = '#{w.id}'; UPDATE skiplock.workers SET master = TRUE WHERE id = '#{gone.id}'")
+    w.master = false
+    w.send(:take_over_master)
+    assert w.master, "a master whose process is gone: taken over at once"
+  ensure
+    pg&.close
+  end
+
   def test_reset_empties_the_queue_and_forgets_the_workers_keeping_the_counters_unless_asked
     w = worker(hostname: 'other-node')
     job(worker: w, running: true)

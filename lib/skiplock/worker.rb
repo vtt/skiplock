@@ -27,8 +27,14 @@ module Skiplock
     end
 
     # The host's master when there's none (it schedules the CRON jobs), else
-    # a worker beside it: the reason said when it isn't the master.
+    # a worker beside it: the reason said when it isn't the master. A row of
+    # this very process is from before it restarted in place (Puma's hot
+    # restart execs in the same process: no at_exit, its row left, fresh, its
+    # pid and sid this process's, so cleanup keeps it): gone first, or it
+    # would hold the master's place until it's 10 minutes old.
     def self.generate(capacity:, hostname:, master: true)
+      previous = self.where(namespace: Skiplock.namespace, hostname: hostname, pid: Process.pid).delete_all
+      Skiplock.logger&.info("[Skiplock] Removed #{previous} worker row#{'s' if previous > 1} of this process (PID: #{Process.pid}) from before it restarted in place") if previous > 0
       worker = self.create!(pid: Process.pid, sid: Process.getsid(), master: master, hostname: hostname, capacity: capacity, namespace: Skiplock.namespace)
     rescue StandardError => ex
       if ex.is_a?(ActiveRecord::RecordNotUnique)
@@ -148,6 +154,7 @@ module Skiplock
             end
             if Process.clock_gettime(Process::CLOCK_MONOTONIC) - timestamp > 60
               heartbeat
+              take_over_master unless self.master
               @executor.post { Rails.application.executor.wrap { Worker.cleanup(self.hostname, stale: @config[:stale_worker]); Job.flush } } if self.master
               timestamp = Process.clock_gettime(Process::CLOCK_MONOTONIC)
             end
@@ -187,6 +194,24 @@ module Skiplock
         self.master = false
       end
       Skiplock.logger.warn "[Skiplock] Worker #{self.id} (PID: #{self.pid}) was not registered (removed as stale, or the queue reset): registered again#{' as master' if registered}" if Skiplock.logger
+    end
+
+    # This host without a live master (its process gone, or no heartbeat for
+    # OWN_HOST_STALE: only the master cleans up, so nobody else would): this
+    # worker becomes it, the dead one's row gone, and sets up the CRON jobs;
+    # another worker that got there first keeps it
+    def take_over_master
+      masters = @connection.exec_params("SELECT id, pid, sid, EXTRACT(EPOCH FROM ((NOW() AT TIME ZONE 'UTC') - updated_at))::float8 AS idle FROM skiplock.workers WHERE hostname = $1 AND #{@namespace_query} AND master = TRUE AND id <> $2", [ self.hostname, self.id ]).to_a
+      return if masters.any? { |row| row['idle'].to_f < OWN_HOST_STALE && (Process.getsid(row['pid'].to_i) rescue nil) == row['sid'].to_i }
+      @connection.transaction do |conn|
+        masters.each { |row| conn.exec_params('DELETE FROM skiplock.workers WHERE id = $1', [ row['id'] ]).clear }
+        conn.exec_params('UPDATE skiplock.workers SET master = TRUE WHERE id = $1', [ self.id ]).clear
+      end
+      self.master = true
+      Skiplock.logger&.info("[Skiplock] No live master worker on #{self.hostname}: this one (PID: #{self.pid}) took over (it schedules the CRON jobs)")
+      @executor.post { Rails.application.executor.wrap { Cron.setup; Job.flush } }
+    rescue ::PG::UniqueViolation
+      # (another worker of this host became it first)
     end
 
     # a time on the database's clock, on this server's (see run)

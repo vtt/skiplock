@@ -149,7 +149,7 @@ Outside the Rails application:
 ## Cron system
 `Skiplock` provides the capability to setup cron jobs for running tasks periodically.  It fully supports the cron syntax to specify the frequency of the jobs.  To setup a cron job, simply assign a valid cron schedule to the constant `CRON` for the Job Class.
 
-Cron schedules are global and are intentionally stored in the default, empty Skiplock namespace. Ruby module namespaces remain part of the complete job class name, so `Reports::CleanupJob` and `Mail::CleanupJob` are distinct schedules. At least one unnamespaced worker must be running to execute cron jobs; workers configured with a nonempty Skiplock namespace do not process them. Both async and standalone master workers reconcile cron definitions at startup.
+Cron schedules are global and are intentionally stored in the default, empty Skiplock namespace. Ruby module namespaces remain part of the complete job class name, so `Reports::CleanupJob` and `Mail::CleanupJob` are distinct schedules. At least one unnamespaced worker must be running to execute cron jobs; workers configured with a nonempty Skiplock namespace do not process them. Both async and standalone master workers reconcile cron definitions at startup. Each host has one master: a process restarted in place (Puma's hot restart, the same PID) is the master again, and when a host's master is gone (its process ended, or no heartbeat for 10 minutes) another worker on that host takes over at its next heartbeat and reconciles them.
 - setup `MyJob` to run as cron job every hour at 30 minutes past
 
     ```ruby
